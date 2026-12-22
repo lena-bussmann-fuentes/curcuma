@@ -2535,7 +2535,7 @@ static void printMetadynamicsHelp()
     std::cout << "     Requires PLUMED2 library (--enable-plumed at build time)." << std::endl;
     std::cout << std::endl;
     // Claude Generated (Dec 2026): native CV metadynamics
-    std::cout << "  3. Native CV metadynamics (distance, dihedral, linear combination):" << std::endl;
+    std::cout << "  3. Native CV metadynamics (distance, dihedral, rmsd, path s/z, combinations):" << std::endl;
     std::cout << "       curcuma -md input.xyz -cvmtd_file cv.json -cvmtd_biasfactor 10" << std::endl;
     std::cout << "     Standard or well-tempered hills on CVs from a json file, walls," << std::endl;
     std::cout << "     PLUMED-format COLVAR/HILLS; no PLUMED needed. docs/CV_METADYNAMICS.md" << std::endl;

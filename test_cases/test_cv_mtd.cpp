@@ -356,6 +356,126 @@ int main()
             "walls only with pace 0 accepted");
     }
 
+    std::cout << "9. Phase 2: rmsd, q = rmsd(P) - rmsd(M), path_s, path_z" << std::endl;
+    {
+        // 7 atoms (C C C C C H H), a reference, its mirror image and a 6-frame path between them
+        const int n = 7;
+        std::vector<int> el = { 6, 6, 6, 6, 6, 1, 1 };
+        auto writeXYZ = [&](const std::string& f, const std::vector<Geometry>& frames) {
+            std::ofstream out(f);
+            out.precision(17);
+            for (const auto& G : frames) {
+                out << G.rows() << "\n\n";
+                for (int a = 0; a < G.rows(); ++a)
+                    out << (el[a] == 6 ? "C" : "H") << " " << G(a, 0) << " " << G(a, 1) << " " << G(a, 2) << "\n";
+            }
+        };
+        Geometry P0 = randomGeometry(rng, n), M0 = P0;
+        M0.col(2) *= -1.0; // mirror image
+        std::vector<Geometry> path;
+        for (int k = 0; k < 6; ++k)
+            path.push_back(P0 + (M0 - P0) * (k / 5.0));
+        writeXYZ("cvt_P.xyz", { P0 });
+        writeXYZ("cvt_M.xyz", { M0 });
+        writeXYZ("cvt_path.xyz", path);
+        ColVar::ParseContext ctx;
+        ctx.natoms = n;
+        ctx.elements = el;
+        const json f = cvFile(R"({"cvs":[
+            {"name":"rp","type":"rmsd","reference":"cvt_P.xyz","atoms":"1-5","sigma":0.05},
+            {"name":"q","type":"combination","sigma":0.01,"unit":"nm","terms":[
+                {"type":"rmsd","reference":"cvt_P.xyz","atoms":"heavy","coeff":1},
+                {"type":"rmsd","reference":"cvt_M.xyz","atoms":"heavy","coeff":-1}]},
+            {"name":"s","type":"path_s","path":"cvt_path.xyz","atoms":"1-5","lambda":2.0,"sigma":0.3},
+            {"name":"z","type":"path_z","path":"cvt_path.xyz","atoms":"1-5","lambda":2.0,"bias":false}],
+           "walls":[{"cv":"z","type":"upper","at":0.05,"kappa":500}]})");
+        CVMetadynamics m;
+        CVMetadynamics::Settings st;
+        st.pace = 1;
+        st.biasfactor = 8.0;
+        st.temperature = 300.0;
+        err.clear();
+        const bool setup_ok = m.setup(f, ctx, st, err);
+        check(setup_ok, "Phase 2 setup " + err);
+        check(ctx.paths.size() == 1, "path_s and path_z of one path share one PathCV");
+        for (std::size_t c = 0; c < m.cvs().size(); ++c) {
+            const auto& cv = m.cvs()[c];
+            double worst = 0.0;
+            for (int trial = 0; trial < 6; ++trial) {
+                const Geometry R = P0 + 0.4 * randomGeometry(rng, n);
+                worst = std::max(worst, fdError([&](const Geometry& X, Geometry* g) { return ColVar::value(cv, X, g); }, R));
+            }
+            std::cout << "    " << cv.name << ": max rel. error " << worst << std::endl;
+            check(worst < 1e-6, "CV '" + cv.name + "' gradient == FD (rel. < 1e-6)");
+        }
+        // whole bias (hills on rp, q, s; wall on z) vs FD
+        Geometry g;
+        for (int k = 0; k < 5; ++k) {
+            m.evaluate(P0 + 0.3 * randomGeometry(rng, n), g);
+            m.deposit(k);
+        }
+        const Geometry R = P0 + 0.3 * randomGeometry(rng, n);
+        const double worst = fdError([&](const Geometry& X, Geometry* gr) {
+            Geometry tmp;
+            const double v = m.evaluate(X, tmp);
+            if (gr)
+                *gr = tmp;
+            return v; },
+            R);
+        std::cout << "    bias on rp, q, s + wall on z: max rel. error " << worst << " (V = " << m.evaluate(R, g) << " Eh)" << std::endl;
+        check(worst < 1e-6, "Phase 2 bias dV/dR == FD (rel. < 1e-6)");
+
+        // values: rmsd(P0) = 0, q(P0) = -rmsd(P0, M0), s at frame k = k + 1 for a large lambda, z(P0) ~ 0
+        const auto& cvs = m.cvs();
+        const double rpm = ColVar::value(cvs[0], M0, nullptr);
+        check(std::abs(ColVar::value(cvs[0], P0, nullptr)) < 1e-10, "rmsd to its own reference = 0");
+        // q over the heavy atoms (1-5, as rp): q(P) = 0 - rmsd(P, M) = -rp(M)
+        check(std::abs(ColVar::value(cvs[1], P0, nullptr) + rpm) < 1e-10, "q(P) = -rmsd(P, M)");
+        // rotation + translation invariance of rmsd, q, s, z
+        Eigen::Matrix3d Rot = Eigen::AngleAxisd(0.7, Eigen::Vector3d(1, 2, 3).normalized()).toRotationMatrix();
+        Geometry Rr = (R * Rot.transpose()).rowwise() + Eigen::RowVector3d(1.0, -2.0, 0.5);
+        double maxinv = 0.0;
+        for (const auto& cv : cvs)
+            maxinv = std::max(maxinv, std::abs(ColVar::value(cv, R, nullptr) - ColVar::value(cv, Rr, nullptr)));
+        check(maxinv < 1e-10, "rmsd, q, s, z invariant under rotation + translation");
+        // s convention: PLUMED 1..N
+        ColVar::ParseContext c2;
+        c2.natoms = n;
+        c2.elements = el;
+        ColVar::CV sharp;
+        ColVar::parse(json::parse(R"({"name":"s","type":"path_s","path":"cvt_path.xyz","lambda":5000,"sigma":0.1})"), c2, sharp, err);
+        const double s0 = ColVar::value(sharp, path[0], nullptr), s3 = ColVar::value(sharp, path[3], nullptr), s5 = ColVar::value(sharp, path[5], nullptr);
+        std::cout << "    s at frames 1, 4, 6 (lambda 5000): " << s0 << " " << s3 << " " << s5 << std::endl;
+        check(std::abs(s0 - 1.0) < 1e-6 && std::abs(s3 - 4.0) < 1e-6 && std::abs(s5 - 6.0) < 1e-6, "path_s = frame number 1..N on the frames (PLUMED PATHMSD)");
+        // kabschRmsd == PathCV: a 2-frame path of identical frames has z = d^2 - ln 2 / lambda
+        writeXYZ("cvt_two.xyz", { P0, P0 });
+        ColVar::CV z2, r2;
+        ColVar::parse(json::parse(R"({"name":"z","type":"path_z","path":"cvt_two.xyz","lambda":3.0,"bias":false})"), c2, z2, err);
+        ColVar::parse(json::parse(R"({"name":"r","type":"rmsd","reference":"cvt_P.xyz","bias":false})"), c2, r2, err);
+        const double d = ColVar::value(r2, R, nullptr), z = ColVar::value(z2, R, nullptr);
+        check(std::abs(d * d - (z + std::log(2.0) / 3.0)) < 1e-12, "rmsd term == PathCV metric (z of a doubled frame = d^2 - ln2/lambda)");
+        // rejections
+        const char* bad[] = {
+            R"({"name":"x","type":"combination","sigma":0.1,"terms":[{"type":"rmsd","reference":"cvt_P.xyz"},{"type":"path_s","path":"cvt_path.xyz"}]})",
+            R"({"name":"x","type":"rmsd","reference":"missing.xyz","sigma":0.1})",
+            R"({"name":"x","type":"rmsd","reference":"cvt_P.xyz","atoms":"1-2","sigma":0.1})",
+            R"({"name":"x","type":"path_s","path":"cvt_P.xyz","sigma":0.1})",
+            R"({"name":"x","type":"path_z","path":"cvt_path.xyz","unit":"A","sigma":0.1})",
+            R"({"name":"x","type":"path_s","path":"cvt_path.xyz","lambda":-1,"sigma":0.1})" };
+        for (const char* b : bad) {
+            ColVar::CV x;
+            err.clear();
+            const bool ok = ColVar::parse(json::parse(b), c2, x, err);
+            check(!ok, std::string("rejected: ") + err);
+        }
+        ColVar::CV x;
+        err.clear();
+        const bool ok = ColVar::parse(json::parse(R"({"name":"x","type":"rmsd","reference":"cvt_P.xyz","sigma":0.1})"), n, x, err);
+        check(!ok, "rmsd without molecule context rejected: " + err);
+        for (const char* fn : { "cvt_P.xyz", "cvt_M.xyz", "cvt_path.xyz", "cvt_two.xyz" })
+            std::remove(fn);
+    }
+
     std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : std::string("All checks passed")) << std::endl;
     return failures ? 1 : 0;
 }

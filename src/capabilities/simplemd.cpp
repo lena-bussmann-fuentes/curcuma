@@ -19,6 +19,7 @@
  */
 
 #include <algorithm>
+#include <filesystem> // Claude Generated (Dec 2026): directory of the cvmtd file
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -4348,7 +4349,19 @@ bool SimpleMD::InitialiseCVMetadynamics()
         return false;
     }
     std::string err;
-    if (!m_cvmtd.setup(cvfile, m_natoms, m_cvmtd_settings, err)) {
+    ColVar::ParseContext ctx;
+    ctx.natoms = m_natoms;
+    ctx.elements = m_molecule.Atoms();
+    ctx.basedir = std::filesystem::path(m_cvmtd_file).parent_path().string();
+    if (ctx.basedir.empty())
+        ctx.basedir = ".";
+    bool ok = false;
+    try {
+        ok = m_cvmtd.setup(cvfile, ctx, m_cvmtd_settings, err);
+    } catch (const std::exception& e) {
+        err = e.what();
+    }
+    if (!ok) {
         CurcumaLogger::error("cvmtd_file '" + m_cvmtd_file + "': " + err);
         return false;
     }

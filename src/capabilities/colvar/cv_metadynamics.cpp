@@ -8,6 +8,7 @@
 
 #include "cv_metadynamics.h"
 
+#include "src/capabilities/path_cv.h"
 #include "src/core/units.h"
 
 #include <fmt/format.h>
@@ -35,6 +36,13 @@ double ehToKjmol(double x) { return CurcumaUnit::Energy::hartree_to_kjmol(x); }
  * "at" is in the unit of the CV, "kappa" in kJ/mol per (unit)^exp. */
 bool CVMetadynamics::setup(const json& cvfile, int natoms, const Settings& settings, std::string& error)
 {
+    ColVar::ParseContext ctx;
+    ctx.natoms = natoms;
+    return setup(cvfile, ctx, settings, error);
+}
+
+bool CVMetadynamics::setup(const json& cvfile, ColVar::ParseContext& ctx, const Settings& settings, std::string& error)
+{
     m_cvs.clear();
     m_biased.clear();
     m_walls.clear();
@@ -49,7 +57,7 @@ bool CVMetadynamics::setup(const json& cvfile, int natoms, const Settings& setti
     std::set<std::string> names;
     for (const auto& jc : cvfile["cvs"]) {
         ColVar::CV cv;
-        if (!ColVar::parse(jc, natoms, cv, error))
+        if (!ColVar::parse(jc, ctx, cv, error))
             return false;
         if (!names.insert(cv.name).second) {
             error = "CV name '" + cv.name + "' is used twice";
@@ -481,6 +489,17 @@ std::string CVMetadynamics::summary() const
         for (const auto& t : cv.terms) {
             if (!terms.empty())
                 terms += " + ";
+            if (t.type == ColVar::TermType::Rmsd) {
+                terms += fmt::format("{}*rmsd({}, {} atoms)", t.coeff, t.reference->file,
+                    t.reference->atoms.empty() ? std::string("all") : std::to_string(t.reference->atoms.size()));
+                continue;
+            }
+            if (t.type == ColVar::TermType::PathS || t.type == ColVar::TermType::PathZ) {
+                terms += fmt::format("{}*path_{}({} frames, lambda {:.6g} 1/A^2, {} atoms)", t.coeff,
+                    t.type == ColVar::TermType::PathS ? "s" : "z", t.path->frames(), t.path->lambda(),
+                    t.path->atoms().empty() ? std::string("all") : std::to_string(t.path->atoms().size()));
+                continue;
+            }
             const int na = t.type == ColVar::TermType::Distance ? 2 : 4;
             std::string atoms;
             for (int a = 0; a < na; ++a)

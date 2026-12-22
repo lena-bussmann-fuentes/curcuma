@@ -60,7 +60,10 @@ public:
         bool stretched = true; ///< PLUMED's stretched, truncated Gaussian (true) or the plain one
     };
 
-    /// Read CVs and walls from the cv file (json), see docs/CV_METADYNAMICS.md.
+    /// Read CVs and walls from the cv file (json), see docs/CV_METADYNAMICS.md. ctx gives the molecule
+    /// (atom count, elements for rmsd/path terms) and the directory relative file names start from.
+    bool setup(const json& cvfile, ColVar::ParseContext& ctx, const Settings& settings, std::string& error);
+    /// Same for distance/dihedral CVs only (no molecule needed).
     bool setup(const json& cvfile, int natoms, const Settings& settings, std::string& error);
 
     /// Total bias V_hills + V_walls [Eh] at R and its gradient dV/dR [Eh/Angstrom]; stores s for deposit() and COLVAR.

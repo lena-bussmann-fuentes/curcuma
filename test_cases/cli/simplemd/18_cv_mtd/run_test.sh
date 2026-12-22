@@ -9,6 +9,8 @@
 #   - NVE with a fixed hill list (-cvmtd_pace 0 -cvmtd_hills_in): Epot + Ekin + V is conserved far better
 #     than Epot + Ekin (force = -dV/dR in sign and size)
 #   - files: COLVAR/HILLS in PLUMED format, WT height column h gamma/(gamma-1), fes.csv
+#   - Phase 2 CVs (rmsd, path_s, path_z): WT hills on rmsd and path_s, an upper wall on path_z, then the
+#     same NVE conservation test with these hills fixed and the wall acting
 #   - -cvmtd_file with -mtd (PLUMED) is refused
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -84,6 +86,59 @@ PY
 )
     echo "std(Epot+Ekin) std(Epot+Ekin+V) range(V) [kJ/mol]: $cons"
     assert_equals "ok" "$(echo "$cons" | awk '{print $4}')" "NVE: Epot + Ekin + V conserved (bias force consistent with bias energy)"
+
+    # --- Phase 2: rmsd + path s/z (references relative to the cv file), NVE with fixed hills + z wall ---
+    python3 - <<'PY'
+# path anti -> gauche: rotate the C8 side of butane about the C5-C8 bond, 6 frames from the start dihedral to 60 deg
+import numpy as np
+L = open('input.xyz').read().split('\n'); n = int(L[0]); el = [l.split()[0] for l in L[2:2 + n]]
+X = np.array([[float(v) for v in l.split()[1:4]] for l in L[2:2 + n]])
+b, c = 4, 7
+adj = {i: [j for j in range(n) if j != i and np.linalg.norm(X[i] - X[j]) < 1.65] for i in range(n)}
+side, todo = {c}, [c]
+while todo:
+    i = todo.pop()
+    for j in adj[i]:
+        if j != b and j not in side:
+            side.add(j); todo.append(j)
+def dih(P):
+    b0, b1, b2 = P[4] - P[0], P[7] - P[4], P[10] - P[7]
+    n1, n2 = np.cross(b0, b1), np.cross(b1, b2)
+    return np.degrees(np.arctan2(np.dot(np.cross(n1, n2), b1 / np.linalg.norm(b1)), np.dot(n1, n2)))
+phi0 = dih(X); out = []; k = (X[c] - X[b]) / np.linalg.norm(X[c] - X[b])
+K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+for target in np.linspace(abs(phi0), 60.0, 6):
+    a = np.radians(np.sign(phi0) * target - phi0)
+    R = np.cos(a) * np.eye(3) + np.sin(a) * K + (1 - np.cos(a)) * np.outer(k, k)
+    Y = X.copy(); Y[list(side)] = (X[list(side)] - X[c]) @ R.T + X[c]
+    out.append(f"{n}\nphi {dih(Y):.1f}\n" + "".join(f"{e} {p[0]:.8f} {p[1]:.8f} {p[2]:.8f}\n" for e, p in zip(el, Y)))
+open('path.xyz', 'w').write("".join(out))
+PY
+    cat > cv_rp.json <<'EOF'
+{"cvs":[{"name":"r","type":"rmsd","reference":"input.xyz","atoms":"heavy","sigma":0.05},
+        {"name":"s","type":"path_s","path":"path.xyz","atoms":"all","sigma":0.3},
+        {"name":"z","type":"path_z","path":"path.xyz","atoms":"all","bias":false}],
+ "walls":[{"cv":"z","type":"upper","at":0.05,"kappa":5000}]}
+EOF
+    run_md run_rp -md.max_time 2000 -md.time_step 1 -md.seed 5 -cvmtd_file ../cv_rp.json -cvmtd_height 1.2 -cvmtd_pace 25 -cvmtd_biasfactor 10
+    assert_equals "0" "$(cat run_rp/rc.txt)" "WT-MTD on rmsd + path_s with a z wall exits cleanly"
+    assert_string_in_file "path_s(6 frames" "run_rp/md.log" "path CV read (6 frames)"
+    assert_string_in_file "#! FIELDS time r s z metad.bias walls.bias md.epot md.ekin" "$(find run_rp -name input.COLVAR | head -1)" "COLVAR header with r, s, z"
+    cp "$(find run_rp -name input.HILLS | head -1)" rp.HILLS
+    run_md run_rpnve -md.max_time 2000 -md.time_step 0.5 -md.thermostat none -md.seed 7 -cvmtd_file ../cv_rp.json -cvmtd_pace 0 \
+        -cvmtd_hills_in ../rp.HILLS -cvmtd_colvar_stride 1
+    assert_equals "0" "$(cat run_rpnve/rc.txt)" "NVE with fixed rmsd/path hills exits cleanly"
+    cons=$(python3 - "$(find run_rpnve -name input.COLVAR | head -1)" <<'PY'
+import sys, statistics as st
+rows = [list(map(float, l.split())) for l in open(sys.argv[1]) if not l.startswith('#')]
+E = [r[6] + r[7] for r in rows]; EV = [r[4] + r[5] + r[6] + r[7] for r in rows]; V = [r[4] + r[5] for r in rows]
+wall = sum(r[5] > 0 for r in rows) / len(rows)
+s, sv = st.pstdev(E), st.pstdev(EV)
+print(f"{s:.4f} {sv:.4f} {max(V)-min(V):.2f} {wall:.2f}", "ok" if sv < 0.2 and sv < 0.25 * s and max(V) - min(V) > 1.0 and wall > 0.02 else "bad")
+PY
+)
+    echo "std(Epot+Ekin) std(Epot+Ekin+V) range(V) [kJ/mol], wall-active fraction: $cons"
+    assert_equals "ok" "$(echo "$cons" | awk '{print $5}')" "NVE: Epot + Ekin + V conserved with rmsd/path hills and the z wall"
 
     # --- refused combination ---
     run_md run_bad -md.max_time 10 -cvmtd_file ../cv_tor.json -mtd true
