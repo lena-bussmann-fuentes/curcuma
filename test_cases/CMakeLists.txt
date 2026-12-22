@@ -1327,6 +1327,12 @@ target_link_libraries(test_umbrella_q curcuma_cap curcuma_core)
 add_test(NAME test_simplemd_umbrella_q COMMAND test_umbrella_q)
 set_tests_properties(test_simplemd_umbrella_q PROPERTIES TIMEOUT 60 LABELS "pathcv;unit")
 
+# Claude Generated (Dec 2026): native CV metadynamics (cvmtd): CV/bias gradients vs FD, PLUMED kernel, WT height, HILLS I/O
+add_executable(test_cv_mtd test_cv_mtd.cpp)
+target_link_libraries(test_cv_mtd curcuma_cap curcuma_core)
+add_test(NAME test_simplemd_cv_mtd COMMAND test_cv_mtd)
+set_tests_properties(test_simplemd_cv_mtd PROPERTIES TIMEOUT 60 LABELS "cvmtd;unit")
+
 # Claude Generated 2026: pure string/path helpers (Kabsch, reparametrisation, double-well FTS)
 add_executable(test_string_path test_string_path.cpp)
 target_link_libraries(test_string_path curcuma_core)

@@ -2523,7 +2523,7 @@ static void printMetadynamicsHelp()
     std::cout << "  conformers and free energy surfaces." << std::endl;
     std::cout << std::endl;
 
-    std::cout << "TWO MODES" << std::endl;
+    std::cout << "THREE MODES" << std::endl;
     std::cout << "  1. Internal RMSD-MTD (recommended for conformational sampling):" << std::endl;
     std::cout << "       curcuma -md input.xyz -rmsd_mtd true -rmsd_mtd_ref_file refs.xyz" << std::endl;
     std::cout << "     Built-in bias based on RMSD from reference structures." << std::endl;
@@ -2533,6 +2533,12 @@ static void printMetadynamicsHelp()
     std::cout << "       curcuma -md input.xyz -mtd true -plumed_file plumed.dat" << std::endl;
     std::cout << "     Full PLUMED2 collective variables and bias potentials." << std::endl;
     std::cout << "     Requires PLUMED2 library (--enable-plumed at build time)." << std::endl;
+    std::cout << std::endl;
+    // Claude Generated (Dec 2026): native CV metadynamics
+    std::cout << "  3. Native CV metadynamics (distance, dihedral, linear combination):" << std::endl;
+    std::cout << "       curcuma -md input.xyz -cvmtd_file cv.json -cvmtd_biasfactor 10" << std::endl;
+    std::cout << "     Standard or well-tempered hills on CVs from a json file, walls," << std::endl;
+    std::cout << "     PLUMED-format COLVAR/HILLS; no PLUMED needed. docs/CV_METADYNAMICS.md" << std::endl;
     std::cout << std::endl;
 
     std::cout << "QUICK START" << std::endl;
@@ -2698,7 +2704,7 @@ void showStructuredHelp(const std::string& category = "") {
         std::cout << std::endl;
 
         std::cout << "Topic Guides:" << std::endl;
-        std::cout << "  curcuma -help metadynamics                 # Metadynamics guide (RMSD-MTD & PLUMED)" << std::endl;
+        std::cout << "  curcuma -help metadynamics                 # Metadynamics guide (RMSD-MTD, CV-MTD & PLUMED)" << std::endl;
         std::cout << std::endl;
 
         std::cout << "Get detailed help: curcuma -help [category|capability]" << std::endl;

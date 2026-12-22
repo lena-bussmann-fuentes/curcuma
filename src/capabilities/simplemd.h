@@ -44,6 +44,7 @@
 class GFNFF;   // Claude Generated (Oct 2026): hydrogen-bond log, defined in gfnff.h
 #include "src/capabilities/rmsd.h"
 #include "src/capabilities/rmsdtraj.h"
+#include "src/capabilities/colvar/cv_metadynamics.h" // Claude Generated (Dec 2026): native CV metadynamics
 
 #include "src/core/energycalculator.h"
 #include "src/core/intra_parallel_context.h"
@@ -818,6 +819,9 @@ private:
     double m_extra_energy = 0.0;             // its value at the current positions [Eh]
     Geometry m_extra_gradient;               // its gradient dW/dR at the current positions [Eh/A]
     void ApplyExtraPotential();              // adds dW/dR to m_eigen_gradient (Claude Generated 2026)
+    void ApplyCVBias();                      // native CV metadynamics: adds dV/dR to m_eigen_gradient (Claude Generated, Dec 2026)
+    bool InitialiseCVMetadynamics();         // reads cvmtd_file, opens COLVAR/HILLS (Claude Generated, Dec 2026)
+    void UpdateCVMetadynamics(int step, double time_fs); // after a step: deposit a hill, write COLVAR (Claude Generated, Dec 2026)
     double m_scalar_target = 0.0, m_scalar_tol = 1e-8;
     int m_scalar_iters = 0;
     int m_spin = 0, m_charge = 0;
@@ -1120,6 +1124,17 @@ private:
     bool m_umbrella_cv_on = false;
     int m_umbrella_cv_frequency = 20;
     std::ofstream m_umbrella_cv_file;
+
+    // Claude Generated (Dec 2026): native CV metadynamics (cvmtd_*), docs/CV_METADYNAMICS.md
+    std::string m_cvmtd_file;
+    bool m_cvmtd_on = false;
+    CVMetadynamics m_cvmtd;
+    CVMetadynamics::Settings m_cvmtd_settings;
+    std::string m_cvmtd_hills_in;
+    int m_cvmtd_colvar_stride = 5;
+    int m_cvmtd_fes_bins = 0;
+    double m_cvmtd_energy = 0.0;             // V_hills + V_walls at the current positions [Eh]
+    std::ofstream m_cvmtd_colvar, m_cvmtd_hills;
     void WriteUmbrellaCV(int step, double time_fs);
 
     // WP-S2 (May 2026): per-step diagnostics JSONL dump
@@ -1403,6 +1418,16 @@ private:
     PARAM(umbrella_q_frequency, Int, 20, "Write a line to <basename>.umbrella_q.csv every N steps (only with umbrella_q).", "System", {})
     PARAM(umbrella_cv, String, "", "Umbrella restraint on a collective variable, W = kappa/2 (q - q0)^2, atoms 1-based: 'sum,i,j,k,l,q0,kappa' (q = d(i,j) + d(k,l), q0 in Angstrom, kappa in kcal/mol/A^2), 'dihedral,i,j,k,l,phi0,kappa' (signed IUPAC dihedral, trans 180, gauche +-60; phi0 in degrees, kappa in kcal/mol/rad^2, periodic), 'diff,i,j,k,q0,kappa' (same as umbrella_q). Empty = off. Excludes umbrella_q and NEB-MD. Writes <basename>.umbrella_cv.csv. See docs/UMBRELLA_Q.md.", "System", {})
     PARAM(umbrella_cv_frequency, Int, 20, "Write a line to <basename>.umbrella_cv.csv every N steps (only with umbrella_cv).", "System", {})
+
+    // --- Native CV metadynamics (Claude Generated, Dec 2026; AI-generated, machine-tested), docs/CV_METADYNAMICS.md ---
+    PARAM(cvmtd_file, String, "", "Native collective-variable metadynamics without PLUMED: json file with the CVs (distance, dihedral, combination = sum c_i f_i; atoms 1-based as in PLUMED) and optional walls. Empty = off. Writes <basename>.COLVAR and <basename>.HILLS in PLUMED format (ps, nm, rad, kJ/mol; plumed sum_hills reads them) and <basename>.fes.csv at the end. Excludes -mtd (PLUMED) and adaptive_step. See docs/CV_METADYNAMICS.md.", "CV-MTD", {})
+    PARAM(cvmtd_height, Double, 1.0, "Hill height W0 in kJ/mol (well-tempered: the height of the first hill).", "CV-MTD", {})
+    PARAM(cvmtd_pace, Int, 100, "Deposit a hill every N MD steps (first after step N). 0 = no hills: only walls and the hills of cvmtd_hills_in act (fixed bias).", "CV-MTD", {})
+    PARAM(cvmtd_biasfactor, Double, 0.0, "Well-tempered bias factor gamma (> 1): h = W0 exp(-V/(kB (gamma-1) T)) with T = the MD temperature, F = -gamma/(gamma-1) V. <= 1 = standard metadynamics.", "CV-MTD", {})
+    PARAM(cvmtd_kernel, String, "stretched", "Hill shape: 'stretched' = PLUMED's default (Gaussian cut at 3.54 sigma and shifted to reach zero there, identical energies and forces to PLUMED METAD) or 'gaussian' (plain, not cut).", "CV-MTD", {})
+    PARAM(cvmtd_hills_in, String, "", "Start from the hills of this PLUMED-format HILLS file (this code's or PLUMED's, same biased CV names); new hills are appended to <basename>.HILLS after them.", "CV-MTD", {})
+    PARAM(cvmtd_colvar_stride, Int, 5, "Write a line to <basename>.COLVAR every N steps.", "CV-MTD", {})
+    PARAM(cvmtd_fes_bins, Int, 0, "Grid points per CV of <basename>.fes.csv (written for 1 or 2 biased CVs). 0 = 200 (1D) or 100 (2D).", "CV-MTD", {})
 
     // --- CSV Status Output (Claude Generated 2026) ---
     PARAM(write_csv, Bool, true, "Write per-step energies/temperatures to <basename>.md.csv in the output directory.", "Output", {})

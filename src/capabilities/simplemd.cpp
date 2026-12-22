@@ -516,6 +516,14 @@ void SimpleMD::LoadControlJson()
     m_umbrella_q_frequency = std::max(1, m_config.get<int>("umbrella_q_frequency"));
     m_umbrella_cv_spec = m_config.get<std::string>("umbrella_cv"); // Claude Generated 2026
     m_umbrella_cv_frequency = std::max(1, m_config.get<int>("umbrella_cv_frequency"));
+    // Claude Generated (Dec 2026): native CV metadynamics, set up in Initialise() (needs m_natoms, m_T0)
+    m_cvmtd_file = m_config.get<std::string>("cvmtd_file");
+    m_cvmtd_settings.height_kjmol = m_config.get<double>("cvmtd_height");
+    m_cvmtd_settings.pace = std::max(0, m_config.get<int>("cvmtd_pace"));
+    m_cvmtd_settings.biasfactor = m_config.get<double>("cvmtd_biasfactor");
+    m_cvmtd_hills_in = m_config.get<std::string>("cvmtd_hills_in");
+    m_cvmtd_colvar_stride = std::max(1, m_config.get<int>("cvmtd_colvar_stride"));
+    m_cvmtd_fes_bins = m_config.get<int>("cvmtd_fes_bins");
 
     // WP-S2 (May 2026): per-step diagnostics JSONL dump
     m_md_diagnostics = m_config.get<bool>("md_diagnostics");
@@ -1444,6 +1452,10 @@ bool SimpleMD::Initialise()
             CurcumaLogger::result_fmt("umbrella_cv: q = d({},{}) - d({},{}), q0 = {:.4f} A, kappa = {:.6f} Eh/A^2",
                 u.i + 1, u.j + 1, u.i + 1, u.k + 1, u.q0, u.kappa);
     }
+
+    // Claude Generated (Dec 2026): native CV metadynamics (docs/CV_METADYNAMICS.md)
+    if (!m_cvmtd_file.empty() && !InitialiseCVMetadynamics())
+        return false;
 
     m_initialised = true;
     return true;
@@ -3006,6 +3018,18 @@ void SimpleMD::prepareRun()
     }
 
     m_Epot = Energy();
+    if (m_cvmtd_on) { // Claude Generated (Dec 2026): the first half-kick sees the CV bias too
+        m_cvmtd_colvar.close();
+        m_cvmtd_colvar.open(outputPath(Basename() + ".COLVAR"));
+        m_cvmtd_colvar << m_cvmtd.colvarHeader();
+        m_cvmtd_hills.close();
+        m_cvmtd_hills.open(outputPath(Basename() + ".HILLS"));
+        m_cvmtd_hills << m_cvmtd.hillsHeader();
+        for (const auto& h : m_cvmtd.hills()) // hills of cvmtd_hills_in: the file holds the whole bias
+            m_cvmtd_hills << m_cvmtd.hillLine(h);
+        m_cvmtd_hills.flush();
+        ApplyCVBias();
+    }
     zeroHeldGradient(); // Claude Generated (Dec 2026)
     if (m_umbrella_q_on) { // Claude Generated 2026: the first half-kick sees the restraint too
         ApplyExtraPotential();
@@ -3032,6 +3056,8 @@ void SimpleMD::prepareRun()
         WriteUmbrellaQ(0, m_currentStep);
     if (m_umbrella_cv_on)
         WriteUmbrellaCV(0, m_currentStep);
+    if (m_cvmtd_on)
+        UpdateCVMetadynamics(0, m_currentStep); // Claude Generated (Dec 2026): COLVAR line of the start structure
 
     // Claude Generated (2026): start the global ramp from the initial setpoint and resolve the
     // thermal regions (atom indices + default complement). A fresh prepareRun() clears any prior
@@ -3895,6 +3921,8 @@ bool SimpleMD::step()
         WriteUmbrellaQ(m_step + 1, m_currentStep + m_dT);
     if (m_umbrella_cv_on && (m_step + 1) % m_umbrella_cv_frequency == 0)
         WriteUmbrellaCV(m_step + 1, m_currentStep + m_dT);
+    if (m_cvmtd_on) // Claude Generated (Dec 2026): hill deposition and COLVAR after the completed step
+        UpdateCVMetadynamics(m_step + 1, m_currentStep + m_dT);
 
     // Claude Generated (Oct 2026): hydrogen-bond log (opt-in; the test is one integer compare when off)
     if (m_hb_log_gfnff && m_step % m_hb_log_frequency == 0)
@@ -4074,6 +4102,17 @@ void SimpleMD::finalizeRun()
         plumed_finalize(m_plumedmain);
     }
 #endif
+    if (m_cvmtd_on) { // Claude Generated (Dec 2026): free energy from the hills of the native CV metadynamics
+        m_cvmtd_colvar.flush();
+        m_cvmtd_hills.flush();
+        if (m_cvmtd.biased().size() >= 1 && m_cvmtd.biased().size() <= 2 && !m_cvmtd.hills().empty()) {
+            std::string err;
+            if (m_cvmtd.writeFes(outputPath(Basename() + ".fes.csv"), m_cvmtd_fes_bins, err))
+                CurcumaLogger::result_fmt("cvmtd: {} hills, free energy written to {}", m_cvmtd.hills().size(), Basename() + ".fes.csv");
+            else
+                CurcumaLogger::warn("cvmtd: no FES: " + err);
+        }
+    }
     if (m_rmsd_mtd) {
         if (m_verbosity >= 1)
             CurcumaLogger::raw("Sum of Energy of COLVARs:");
@@ -4274,6 +4313,84 @@ void SimpleMD::ApplyExtraPotential()
         m_extra_gradient = g; // same step as m_gradient_true, see extraPotentialGradient()
     } else {
         m_extra_gradient.resize(0, 3);
+    }
+}
+
+/* Claude Generated (Dec 2026): native CV metadynamics, see src/capabilities/colvar/cv_metadynamics.h and
+ * docs/CV_METADYNAMICS.md. Reads the cv file and the start hills; needs m_natoms and m_T0. */
+bool SimpleMD::InitialiseCVMetadynamics()
+{
+    if (m_mtd) {
+        CurcumaLogger::error("cvmtd_file and -mtd (PLUMED) exclude each other");
+        return false;
+    }
+    if (m_adaptive_step) {
+        CurcumaLogger::error("cvmtd_file and adaptive_step exclude each other (a redone step would deposit twice)");
+        return false;
+    }
+    const std::string kernel = m_config.get<std::string>("cvmtd_kernel");
+    if (kernel != "stretched" && kernel != "gaussian") {
+        CurcumaLogger::error("cvmtd_kernel '" + kernel + "' unknown (stretched | gaussian)");
+        return false;
+    }
+    m_cvmtd_settings.stretched = kernel == "stretched";
+    m_cvmtd_settings.temperature = m_T0;
+    json cvfile;
+    try {
+        std::ifstream in(m_cvmtd_file);
+        if (!in) {
+            CurcumaLogger::error("cvmtd_file '" + m_cvmtd_file + "' cannot be opened");
+            return false;
+        }
+        in >> cvfile;
+    } catch (const std::exception& e) {
+        CurcumaLogger::error("cvmtd_file '" + m_cvmtd_file + "': " + e.what());
+        return false;
+    }
+    std::string err;
+    if (!m_cvmtd.setup(cvfile, m_natoms, m_cvmtd_settings, err)) {
+        CurcumaLogger::error("cvmtd_file '" + m_cvmtd_file + "': " + err);
+        return false;
+    }
+    if (!m_cvmtd_hills_in.empty()) {
+        int n = 0;
+        if (!m_cvmtd.readHills(m_cvmtd_hills_in, n, err)) {
+            CurcumaLogger::error("cvmtd_hills_in: " + err);
+            return false;
+        }
+        CurcumaLogger::result_fmt("cvmtd: {} hills read from {}", n, m_cvmtd_hills_in);
+    }
+    m_cvmtd_on = true;
+    CurcumaLogger::result("cvmtd: native CV metadynamics (" + m_cvmtd_file + ")\n" + m_cvmtd.summary());
+    return true;
+}
+
+/* Claude Generated (Dec 2026): V = V_hills + V_walls; its gradient goes into the gradient BEFORE
+ * m_gradient_true is stored (as ApplyExtraPotential), so the integrator moves the atoms with
+ * -d(E + V)/dR. SimpleMD integrates v -= dt g/m: adding +dV/dR to the gradient is the correct sign. */
+void SimpleMD::ApplyCVBias()
+{
+    if (!m_cvmtd_on)
+        return;
+    Geometry g;
+    m_cvmtd_energy = m_cvmtd.evaluate(m_eigen_geometry, g);
+    m_eigen_gradient += g;
+}
+
+/* Claude Generated (Dec 2026): called after step `step` (positions, Epot, Ekin of its end; the CV values
+ * are those of the last ApplyCVBias at these positions). COLVAR first (bias before the new hill, as PLUMED
+ * prints before it updates), then the hill. */
+void SimpleMD::UpdateCVMetadynamics(int step, double time_fs)
+{
+    const double time_ps = time_fs / 1000.0;
+    if (step % m_cvmtd_colvar_stride == 0 && m_cvmtd_colvar.is_open())
+        m_cvmtd_colvar << m_cvmtd.colvarLine(time_ps, m_Epot, m_Ekin);
+    if (m_cvmtd.depositDue(step)) {
+        const auto& hill = m_cvmtd.deposit(time_ps);
+        if (m_cvmtd_hills.is_open()) {
+            m_cvmtd_hills << m_cvmtd.hillLine(hill);
+            m_cvmtd_hills.flush();
+        }
     }
 }
 
@@ -5020,6 +5137,7 @@ void SimpleMD::Verlet()
 #endif
     WallPotential();
     ApplyExtraPotential(); // Claude Generated 2026: e.g. NEB-MD z wall; part of trueGradient()
+    ApplyCVBias(); // Claude Generated (Dec 2026): native CV metadynamics; part of trueGradient()
     ApplyExternalPotentials();
     m_gyration_potential = ApplyGyrationBias();
     m_rg_flood_potential = ApplyRgFlood();
@@ -5354,6 +5472,7 @@ void SimpleMD::Rattle()
 #endif
     WallPotential();
     ApplyExtraPotential(); // Claude Generated 2026: e.g. NEB-MD z wall; part of trueGradient()
+    ApplyCVBias(); // Claude Generated (Dec 2026): native CV metadynamics; part of trueGradient()
     ApplyExternalPotentials();
     m_gyration_potential = ApplyGyrationBias();
     m_rg_flood_potential = ApplyRgFlood();
